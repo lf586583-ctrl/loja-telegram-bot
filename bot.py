@@ -2,6 +2,8 @@
 
 Produtos e estoque são gerenciados pelo próprio Telegram (comandos do dono).
 """
+import asyncio
+import base64
 import html
 import json
 import logging
@@ -11,6 +13,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pagamento as pz
 from telegram import InlineKeyboardButton as Btn
 from telegram import InlineKeyboardMarkup as Kb
 from telegram import Update
@@ -34,7 +37,8 @@ TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
          or os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TOKEN"))
 CHAVE_PIX = os.environ.get("CHAVE_PIX", "")
 # Sem chave Pix a loja fica em modo teste: recarga é simulada e os códigos são falsos.
-MODO_TESTE = os.environ.get("MODO_TESTE", "0" if CHAVE_PIX else "1") == "1"
+# Com a PagueZy configurada, o Pix é automático (PAGUEZY_API_KEY e PAGUEZY_API_SECRET).
+MODO_TESTE = not pz.ATIVO and os.environ.get("MODO_TESTE", "0" if CHAVE_PIX else "1") == "1"
 DB = Path(os.environ.get("DB_PATH", BASE / "loja.db"))
 VALIDADE_PEDIDO = timedelta(minutes=15)
 RECARGA_MIN = 1.0
@@ -86,6 +90,10 @@ def db() -> sqlite3.Connection:
             PRIMARY KEY (codigo, cliente_id));
         """
     )
+    try:
+        con.execute("ALTER TABLE recargas ADD COLUMN txid TEXT")
+    except sqlite3.OperationalError:
+        pass  # já existe
     return con
 
 
@@ -259,6 +267,9 @@ async def botoes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("simular:"):
         await simular_pagamento(update, ctx, int(data[8:]))
 
+    elif data.startswith("verificar:"):
+        await verificar_pagamento(update, ctx, int(data[10:]))
+
     elif data.startswith("cancelar:"):
         with db() as con:
             con.execute("UPDATE recargas SET status='cancelada' WHERE id=? AND cliente_id=? AND status='pendente'",
@@ -316,6 +327,8 @@ async def criar_recarga(update: Update, ctx, valor: float):
         rid = con.execute("INSERT INTO recargas (cliente_id, valor, status, criado_em) VALUES (?,?,?,?)",
                           (user.id, valor, "pendente", agora().isoformat(timespec="seconds"))).lastrowid
     ctx.user_data.pop("esperando", None)
+    if pz.ATIVO:
+        return await recarga_pix_automatico(update, ctx, rid, valor)
     if MODO_TESTE:
         texto = (f"💠 <b>Pedido {rid}</b>\nRecarga de saldo\nValor: <b>{brl(valor)}</b>\n\n"
                  "Aqui vai aparecer o Pix de verdade. Por enquanto, use o botão para fingir que pagou.\n"
@@ -331,7 +344,101 @@ async def criar_recarga(update: Update, ctx, valor: float):
     await mostrar(update, texto, teclado, nova=True)
 
 
-def creditar_recarga(rid: int, exigir_cliente: int | None = None, checar_validade: bool = False):
+async def recarga_pix_automatico(update: Update, ctx, rid: int, valor: float):
+    try:
+        cob = await pz.criar_cobranca(valor)
+    except Exception as erro:
+        log.exception("Falha ao criar cobrança PagueZy")
+        with db() as con:
+            con.execute("UPDATE recargas SET status='erro' WHERE id=?", (rid,))
+        msg = str(erro) if isinstance(erro, pz.ErroPagamento) else "Não consegui gerar o Pix agora."
+        return await mostrar(update, f"❌ {e(msg)}\nTente de novo em instantes.", Kb([[BTN_MENU]]), nova=True)
+    with db() as con:
+        con.execute("UPDATE recargas SET txid=? WHERE id=?", (cob["id"], rid))
+
+    img = cob.get("qr_imagem")
+    if isinstance(img, str) and img:
+        try:
+            if img.startswith("http"):
+                await update.effective_chat.send_photo(img)
+            else:
+                await update.effective_chat.send_photo(base64.b64decode(img.split(",", 1)[-1]))
+        except Exception as erro:  # QR é opcional: o copia e cola basta
+            log.warning("Não consegui enviar o QR code: %s", erro)
+
+    linhas = [[Btn("🔄 Já paguei", callback_data=f"verificar:{rid}")]]
+    if pz.SANDBOX:
+        linhas.insert(0, [Btn("✅ Simular pagamento (sandbox)", callback_data=f"simular:{rid}")])
+    linhas.append([Btn("❌ Cancelar", callback_data=f"cancelar:{rid}")])
+    await mostrar(
+        update,
+        f"💠 <b>Pedido {rid}</b>\nRecarga de saldo\nValor: <b>{brl(valor)}</b>\n\n"
+        f"📋 <b>Pix copia e cola</b> (toque para copiar):\n<code>{e(cob['copia_cola'])}</code>\n\n"
+        "Pague no app do seu banco. O saldo entra <b>sozinho</b> assim que o Pix for confirmado. ⚡",
+        Kb(linhas), nova=True)
+
+
+async def avisar_credito(bot, rid: int, uid: int, valor: float):
+    await bot.send_message(uid, f"✅ Pagamento recebido! Seu saldo agora é <b>{brl(saldo_de(uid))}</b>.",
+                           parse_mode=ParseMode.HTML,
+                           reply_markup=Kb([[Btn("🛒 Ver produtos", callback_data="produtos"), BTN_MENU]]))
+    if dono_id() and dono_id() != uid:
+        await bot.send_message(dono_id(), f"💰 Pix recebido: pedido {rid} · {brl(valor)} (cliente {uid})")
+
+
+async def checar_recarga(bot, r) -> str:
+    """Consulta a PagueZy e credita se pago. Devolve 'pago', 'falhou' ou 'pendente'."""
+    situacao = await pz.consultar(r["txid"])
+    if situacao == "pago":
+        res = creditar_recarga(r["id"], confirmado_pelo_banco=True)
+        if not isinstance(res, str):
+            await avisar_credito(bot, r["id"], *res)
+    elif situacao == "falhou":
+        with db() as con:
+            con.execute("UPDATE recargas SET status='expirada' WHERE id=? AND status='pendente'", (r["id"],))
+    return situacao
+
+
+async def verificar_pagamento(update: Update, ctx, rid: int):
+    with db() as con:
+        r = con.execute("SELECT * FROM recargas WHERE id=? AND cliente_id=?", (rid, update.effective_user.id)).fetchone()
+    if not r or not r["txid"]:
+        return await update.callback_query.answer("Pedido não encontrado.", show_alert=True)
+    if r["status"] == "paga":
+        return await update.callback_query.answer("Esse pedido já foi pago. ✅", show_alert=True)
+    try:
+        situacao = await checar_recarga(ctx.bot, r)
+    except Exception:
+        log.exception("Falha ao consultar PagueZy")
+        return await update.callback_query.answer("Não consegui consultar agora. Tente de novo.", show_alert=True)
+    if situacao == "pendente":
+        await update.callback_query.answer("Ainda não recebemos o Pix. Se já pagou, aguarde alguns segundos.",
+                                           show_alert=True)
+
+
+async def vigiar_pagamentos(app: Application):
+    """Confere as recargas Pix pendentes a cada 15 segundos."""
+    while True:
+        await asyncio.sleep(15)
+        try:
+            limite = (agora() - timedelta(hours=24)).isoformat(timespec="seconds")
+            with db() as con:
+                con.execute("UPDATE recargas SET status='expirada' WHERE status='pendente' AND criado_em < ?",
+                            (limite,))
+                pendentes = con.execute(
+                    "SELECT * FROM recargas WHERE txid IS NOT NULL AND status IN ('pendente','cancelada') "
+                    "AND criado_em >= ?", (limite,)).fetchall()
+            for r in pendentes:
+                try:
+                    await checar_recarga(app.bot, r)
+                except Exception as erro:
+                    log.warning("Consulta do pedido %s falhou: %s", r["id"], erro)
+        except Exception:
+            log.exception("Erro no vigia de pagamentos")
+
+
+def creditar_recarga(rid: int, exigir_cliente: int | None = None, checar_validade: bool = False,
+                     confirmado_pelo_banco: bool = False):
     """Marca a recarga como paga e credita o saldo. Devolve (cliente_id, valor) ou um texto de erro."""
     con = db()
     try:
@@ -340,7 +447,9 @@ def creditar_recarga(rid: int, exigir_cliente: int | None = None, checar_validad
         if not r or (exigir_cliente and r["cliente_id"] != exigir_cliente):
             con.rollback()
             return "Pedido não encontrado."
-        if r["status"] != "pendente":
+        # Pix confirmado pelo banco sempre vale, mesmo se o cliente cancelou ou o pedido expirou.
+        aceitos = ("pendente", "cancelada", "expirada") if confirmado_pelo_banco else ("pendente",)
+        if r["status"] not in aceitos:
             con.rollback()
             return f"Esse pedido não está mais pendente ({r['status']})."
         if checar_validade and agora() - datetime.fromisoformat(r["criado_em"]) > VALIDADE_PEDIDO:
@@ -356,6 +465,22 @@ def creditar_recarga(rid: int, exigir_cliente: int | None = None, checar_validad
 
 
 async def simular_pagamento(update: Update, ctx, rid: int):
+    if pz.ATIVO and pz.SANDBOX:
+        with db() as con:
+            r = con.execute("SELECT * FROM recargas WHERE id=? AND cliente_id=?",
+                            (rid, update.effective_user.id)).fetchone()
+        if not r or not r["txid"]:
+            return
+        try:
+            await pz.simular_pago(r["txid"])
+            await asyncio.sleep(1)
+            situacao = await checar_recarga(ctx.bot, r)
+        except Exception as erro:
+            log.exception("Falha ao simular pagamento")
+            return await update.callback_query.answer(f"Erro: {erro}"[:190], show_alert=True)
+        if situacao == "pendente":
+            await update.callback_query.answer("Simulado! O saldo entra em alguns segundos.", show_alert=True)
+        return
     if not MODO_TESTE:
         return
     res = creditar_recarga(rid, exigir_cliente=update.effective_user.id, checar_validade=True)
@@ -369,6 +494,9 @@ async def comprovante(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if MODO_TESTE or not dono_id() or eh_dono(update):
         return
+    if pz.ATIVO:
+        return await update.message.reply_text(
+            "Não precisa mandar comprovante: o Pix é confirmado automaticamente e o saldo entra sozinho. ⚡")
     registrar(user)
     with db() as con:
         r = con.execute("SELECT * FROM recargas WHERE cliente_id=? AND status='pendente' ORDER BY id DESC LIMIT 1",
@@ -488,7 +616,8 @@ async def painel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         clientes = con.execute("SELECT COUNT(*) FROM clientes").fetchone()[0]
     lista = "\n".join(f"<b>{p['id']}</b>. {e(p['nome'])} · {brl(p['preco'])} · estoque {p['qtd']}"
                       for p in produtos_ativos()) or "(nenhum produto)"
-    modo = "\n🧪 Modo teste ligado (defina CHAVE_PIX para vender de verdade)." if MODO_TESTE else ""
+    modo = ("\n🧪 Modo teste ligado (defina CHAVE_PIX ou a PagueZy para vender de verdade)." if MODO_TESTE
+            else "\n🧪 PagueZy em SANDBOX (Pix de teste)." if pz.SANDBOX else "")
     await update.effective_chat.send_message(
         f"🛠️ <b>Painel do dono</b>{modo}\n\nVendas: <b>{n_vendas}</b> ({brl(total)})\nClientes: <b>{clientes}</b>\n\n"
         f"{lista}\n\n{AJUDA_DONO}", parse_mode=ParseMode.HTML)
@@ -583,7 +712,11 @@ def main():
     if not TOKEN:
         raise SystemExit("Defina a variável de ambiente BOT_TOKEN com o token do @BotFather.")
     preparar_banco()
-    app = Application.builder().token(TOKEN).build()
+    async def ao_iniciar(app: Application):
+        if pz.ATIVO:
+            app.create_task(vigiar_pagamentos(app))
+
+    app = Application.builder().token(TOKEN).post_init(ao_iniciar).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("dono", dono_cmd))
     app.add_handler(CommandHandler("painel", painel))
@@ -596,7 +729,8 @@ def main():
     app.add_handler(CallbackQueryHandler(botoes))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, comprovante))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, texto))
-    log.info("Bot rodando (modo %s)...", "TESTE" if MODO_TESTE else "REAL")
+    log.info("Bot rodando (modo %s)...", "PIX AUTOMÁTICO" + (" SANDBOX" if pz.SANDBOX else "") if pz.ATIVO
+             else "TESTE" if MODO_TESTE else "PIX MANUAL")
     app.run_polling(drop_pending_updates=True)
 
 
