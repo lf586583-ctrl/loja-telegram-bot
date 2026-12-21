@@ -1,0 +1,5 @@
+pedidos.db
+__pycache__/
+*.pyc
+.env
+loja.db

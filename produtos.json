@@ -1,0 +1,5 @@
+[
+  {"nome": "Jogo de aventura (exemplo)", "preco": 29.90, "descricao": "Key digital de exemplo. Troque pelos seus produtos com /novo e /remover."},
+  {"nome": "Jogo de corrida (exemplo)", "preco": 49.90, "descricao": "Key digital de exemplo."},
+  {"nome": "Gift card R$ 50 (exemplo)", "preco": 55.00, "descricao": "Gift card de exemplo."}
+]
