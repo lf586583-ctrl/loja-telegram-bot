@@ -41,7 +41,7 @@ CHAVE_PIX = os.environ.get("CHAVE_PIX", "")
 MODO_TESTE = not pz.ATIVO and os.environ.get("MODO_TESTE", "0" if CHAVE_PIX else "1") == "1"
 DB = Path(os.environ.get("DB_PATH", BASE / "loja.db"))
 VALIDADE_PEDIDO = timedelta(minutes=15)
-RECARGA_MIN = 1.0
+RECARGA_MIN = float(os.environ.get("RECARGA_MIN", "2"))  # a PagueZy só aceita Pix a partir de R$ 2,00
 
 e = html.escape  # escapa texto vindo de usuários antes de usar HTML
 
